@@ -581,7 +581,7 @@ function pickMat(rows,mat){
 /* 酸洗交叉单元＝一包：包支数来自“设备效率·酸洗 支/包”，节拍来自“酸洗节拍 min/包” */
 function acidPackOf(it){
   const eff=DB.eff;
-  const pk=pickRow(eff.picklePack.rows,it.od);
+  const pk=pickRow(eff.picklePack.rows,'od',it.od);
   const pi=pickMat(eff.picklePitch.rows,it.mat);
   const L=it.len||TUBE_LEN_DEFAULT;
   return {qty:Math.max(1,Math.round(pk.packs||1)),
@@ -676,20 +676,16 @@ function needMen(id){
   const st=DB.stations.find(x=>x.id===id);
   return st?Math.max(0,Number(st.men)||0):0;
 }
-function calcOrder(o,qtyOverride){
-  const Q=(qtyOverride==null?Math.max(0,Number(o.qty)||0):Math.max(0,Number(qtyOverride)||0));
-  const it=itemOf(o), rt=routeOf(o.route), c=DB.cfg;
-  const bom=bomOf(o);
+/* 每道工序该用哪个规格算：两道拔的第一道用中间道次规格，其余用成品规格。
+   calcOrder（订单/甘特）和 renderHours（工时测算）共用这一个函数，避免两页数值不一致。 */
+function stepItemsOf(o,rt,it,bom){
   const cdCount=rt.steps.filter(s=>s==='冷拔').length;
-  /* 两道拔：第一道按中间道次规格算，第二道按成品规格算；同单所有拔制道次锁在同一台机 */
-  const billetIt=(function(){
-    if(!bom) return null;
-    return {od:bom.bod,idia:bom.bid,wall:bom.bwall,mat:bom.bmat||it.mat,len:it.len};
-  })();
+  const billetIt=(bom?{od:bom.bod,idia:bom.bid,wall:bom.bwall,mat:bom.bmat||it.mat,len:it.len}:null);
   let midIt=null;
   if(cdCount>=2){
-    if(o.mid&&parsePart(o.mid).od) midIt=Object.assign(itemOf({part:o.mid,mat:o.mat}),{derived:false});
-    else {
+    if(o&&o.mid&&parsePart(o.mid).od){
+      midIt=Object.assign(itemOf({part:o.mid,mat:it.mat}),{derived:false});
+    }else{
       const bOd=(billetIt?billetIt.od:it.od*1.06);
       const mOd=Math.round((bOd+it.od)/2);
       const mWall=Math.max(0.5,Math.round((((billetIt?billetIt.wall:it.wall*1.15)+it.wall)/2)*10)/10);
@@ -697,9 +693,24 @@ function calcOrder(o,qtyOverride){
     }
   }
   let cdN=0;
+  const items=rt.steps.map(s=>{
+    if(s!=='冷拔'||!midIt) return it;
+    const u=(cdN===0?midIt:it);
+    cdN++;
+    return u;
+  });
+  return {items:items,midIt:midIt,billetIt:billetIt,cdPasses:cdCount};
+}
+function calcOrder(o,qtyOverride){
+  const Q=(qtyOverride==null?Math.max(0,Number(o.qty)||0):Math.max(0,Number(qtyOverride)||0));
+  const it=itemOf(o), rt=routeOf(o.route), c=DB.cfg;
+  const bom=bomOf(o);
+  const cdCount=rt.steps.filter(s=>s==='冷拔').length;
+  /* 两道拔：第一道按中间道次规格算，第二道按成品规格算；同单所有拔制道次锁在同一台机 */
+  const si=stepItemsOf(o,rt,it,bom);
+  const midIt=si.midIt, billetIt=si.billetIt;
   const mk=(s,i)=>{
-    let useIt=it;
-    if(s==='冷拔'&&midIt){ useIt=(cdN===0?midIt:it); cdN++; }
+    const useIt=si.items[i];
     const m=stepMin(s,useIt), st=stationOf(s);
     const done=doneQty(o,s), remQty=Math.max(0,Q-done);
     const yl=stepYield(s);
@@ -977,7 +988,9 @@ function planSchedule(opt){
     const bkey=billetKeyOf(o), okey=matKey(o.billet||o.part,o.mat);
     /* 只认“毛管规格＋毛管材质”这一把键：库存里没有这个规格，就是缺料，不再拿成品品号的库存去冒充 */
     const k=bkey, a=avail[bkey]||0, pl=pipe[bkey]||null;
-    const need=netQ>0?Math.max(1,Math.ceil(netQ/yld)):0;
+    /* 坯料需求按 BOM 用量折算：qty 为“坯支/成品支”(0.68~0.94)；无 BOM 才按 1:1 */
+    const bq=(calc&&calc.bom&&Number(calc.bom.qty)>0)?Number(calc.bom.qty):1;
+    const need=netQ>0?Math.max(1,Math.ceil(netQ*bq/yld)):0;
     let got=0, readyMs=0, short=0;
     const a0=a||0;
     if(a0>0){ const take=Math.min(a0,need); avail[k]=a0-take; got+=take; }
@@ -1921,10 +1934,12 @@ function renderHours(){
   const item={od:p.od||175,idia:p.idia||150,wall:p.wall||12.5,mat:HIN.mat,len:Number(DB.cfg.len)};
   const rt=routeOf(HIN.route);
   const qty=Math.max(1,Math.round(HIN.qty||120));
+  /* 与订单/甘特同一口径：两道拔的第一道按中间道次规格算 */
+  const si=stepItemsOf(null,rt,item,bomOf({part:HIN.part,mat:HIN.mat}));
   const rows=rt.steps.map((s,i)=>{
-    const m=stepMin(s,item), st=stationOf(s);
+    const m=stepMin(s,si.items[i]), st=stationOf(s);
     const run=m.min*qty/60/Number(DB.cfg.oee||1), setup=(Number(st.setup)||0)/60, tot=run+setup;
-    const all=rt.steps.reduce((a,x)=>a+stepMin(x,item).min*qty/60/Number(DB.cfg.oee||1),0)+rt.steps.reduce((a,x)=>a+(Number(stationOf(x).setup)||0)/60,0);
+    const all=rt.steps.reduce((a,x,j)=>a+stepMin(x,si.items[j]).min*qty/60/Number(DB.cfg.oee||1),0)+rt.steps.reduce((a,x)=>a+(Number(stationOf(x).setup)||0)/60,0);
     return {i:i+1,s:s,st:st.id,min:m.min,fml:m.fml,run:run,setup:setup,tot:tot,share:all>0?tot/all:0};
   });
   const piece=sum(rows.map(r=>r.min)), total=sum(rows.map(r=>r.tot));
